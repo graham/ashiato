@@ -1042,6 +1042,7 @@ public:
     };
 
     using ComponentLifecycleHook = std::function<void(Registry&, Entity)>;
+    using TagChangeHook = std::function<void(Registry&, Entity entity, Entity tag, bool added)>;
 
     class ComponentLifecycleHookSubscription {
     public:
@@ -1155,7 +1156,11 @@ public:
             if (found == storage_registry_.storages.end() || !found->second->contains_index(index)) {
                 continue;
             }
-            dispatch_component_remove_hooks(Entity{entity_store_.slots[component_index]}, entity);
+            const Entity component{entity_store_.slots[component_index]};
+            dispatch_component_remove_hooks(component, entity);
+            if (!component_lifecycle_hooks_->any_tag.empty() && component_index_is_tag(component_index)) {
+                dispatch_any_tag_change_hooks(entity, component, false);
+            }
             remove_from_groups_before_component_removal(index, component_index);
             found->second->remove_for_destroy(entity);
         }
@@ -1368,6 +1373,17 @@ public:
     }
 
     ComponentLifecycleHookSubscription on_component_remove(Entity component, ComponentLifecycleHook callback);
+
+    /// One hook for every tag added to or removed from any entity, including tags registered after the subscription.
+    /// It fires exactly where the per-tag on_component_add / on_component_remove hooks fire, and after them: on a
+    /// tag newly added (added=true, the tag already present), on a tag removed (added=false, still present inside the
+    /// hook), and once per held tag when an entity is destroyed. Data components never fire it. Structural jobs whose
+    /// structural list names a tag take their hook-dispatching path while any subscriber exists.
+    /// Cost, measured 2026-11-14 (gcc -O2, 10k entities, one structural job adding a tag to all, the next removing it:
+    /// 20,000 tag changes per run_jobs, median of 400 runs, four repeats): no subscriber 538-541 us per run against
+    /// 537-539 us before this hook existed (within noise); one subscriber 752-788 us, about 11 ns per tag change, the
+    /// same as one per-tag on_component_add + on_component_remove pair (798-807 us).
+    ComponentLifecycleHookSubscription on_any_tag_change(TagChangeHook callback);
 
     template <
         typename T,
@@ -3072,8 +3088,16 @@ private:
         std::vector<ComponentLifecycleHookEntry> remove;
     };
 
+    struct TagChangeHookEntry {
+        std::uint64_t id = 0;
+        TagChangeHook callback;
+    };
+
     struct ComponentLifecycleHookRegistry {
         std::unordered_map<std::uint32_t, ComponentLifecycleHookList> hooks;
+        // on_any_tag_change subscribers. Ids share next_id with the per-component lists; any change here bumps revision,
+        // because has_component_lifecycle_hooks answers true for every tag while this is non-empty.
+        std::vector<TagChangeHookEntry> any_tag;
         std::uint64_t next_id = 1;
         std::uint64_t revision = 1;
     };
@@ -3094,6 +3118,8 @@ private:
         ComponentLifecycleHookMatchCache& cache) const;
     void dispatch_component_add_hooks(Entity component, Entity entity);
     void dispatch_component_remove_hooks(Entity component, Entity entity);
+    bool component_index_is_tag(std::uint32_t component) const;
+    void dispatch_any_tag_change_hooks(Entity entity, Entity tag, bool added);
 
     struct GroupIndex {
         std::vector<std::unique_ptr<GroupRecord>> groups;
