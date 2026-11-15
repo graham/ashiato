@@ -130,6 +130,35 @@ Registry::ComponentLifecycleHookSubscription Registry::on_component_remove(
     return subscribe_component_lifecycle_hook(component, false, std::move(callback));
 }
 
+Registry::ComponentLifecycleHookSubscription Registry::on_any_tag_change(TagChangeHook callback) {
+    require_runtime_registry_access_allowed("on_any_tag_change");
+    if (!callback) {
+        return ComponentLifecycleHookSubscription{};
+    }
+
+    const std::uint64_t id = component_lifecycle_hooks_->next_id++;
+    component_lifecycle_hooks_->any_tag.push_back(TagChangeHookEntry{id, std::move(callback)});
+    ++component_lifecycle_hooks_->revision;
+
+    const std::weak_ptr<ComponentLifecycleHookRegistry> weak_hooks = component_lifecycle_hooks_;
+    return ComponentLifecycleHookSubscription([weak_hooks, id]() {
+        const std::shared_ptr<ComponentLifecycleHookRegistry> hooks = weak_hooks.lock();
+        if (!hooks) {
+            return;
+        }
+
+        std::vector<TagChangeHookEntry>& entries = hooks->any_tag;
+        const std::size_t old_size = entries.size();
+        const auto new_end = std::remove_if(entries.begin(), entries.end(), [&](const TagChangeHookEntry& entry) {
+            return entry.id == id;
+        });
+        entries.erase(new_end, entries.end());
+        if (entries.size() != old_size) {
+            ++hooks->revision;
+        }
+    });
+}
+
 Registry::ComponentLifecycleHookSubscription Registry::subscribe_component_lifecycle_hook(
     Entity component,
     bool add_hook,
@@ -207,8 +236,34 @@ void Registry::unsubscribe_component_lifecycle_hook(std::uint32_t component, boo
 
 bool Registry::has_component_lifecycle_hooks(std::uint32_t component) const {
     const auto found = component_lifecycle_hooks_->hooks.find(component);
-    return found != component_lifecycle_hooks_->hooks.end() &&
-        (!found->second.add.empty() || !found->second.remove.empty());
+    if (found != component_lifecycle_hooks_->hooks.end() &&
+        (!found->second.add.empty() || !found->second.remove.empty())) {
+        return true;
+    }
+    // An on_any_tag_change subscriber is a hook on every tag. Without this a structural job that adds or removes a tag
+    // takes the no-dispatch path (component_lifecycle_hooks_match) and the subscriber silently misses the change.
+    // Only reached when a job's hook cache revision has moved, so one record lookup here is off the per-entity path.
+    return !component_lifecycle_hooks_->any_tag.empty() && component_index_is_tag(component);
+}
+
+bool Registry::component_index_is_tag(std::uint32_t component) const {
+    const auto found = component_catalog_.records.find(component);
+    return found != component_catalog_.records.end() && found->second.info.tag;
+}
+
+void Registry::dispatch_any_tag_change_hooks(Entity entity, Entity tag, bool added) {
+    if (component_lifecycle_hooks_->any_tag.empty()) {
+        return;
+    }
+
+    std::vector<TagChangeHook> callbacks;
+    callbacks.reserve(component_lifecycle_hooks_->any_tag.size());
+    for (const TagChangeHookEntry& entry : component_lifecycle_hooks_->any_tag) {
+        callbacks.push_back(entry.callback);
+    }
+    for (const TagChangeHook& callback : callbacks) {
+        callback(*this, entity, tag, added);
+    }
 }
 
 bool Registry::component_lifecycle_hooks_match(
@@ -285,6 +340,9 @@ bool Registry::add_tag_impl(Entity entity, Entity tag) {
     if constexpr (DispatchHooks) {
         if (created) {
             dispatch_component_add_hooks(tag, entity);
+            if (!component_lifecycle_hooks_->any_tag.empty()) {
+                dispatch_any_tag_change_hooks(entity, tag, true);
+            }
         }
     }
     return true;
@@ -370,7 +428,12 @@ bool Registry::remove_component(Entity entity, Entity component) {
             return false;
         }
         if constexpr (DispatchHooks) {
+            // Read before the per-tag hooks run: they may register components, and the answer must not depend on them.
+            const bool is_tag = record.info.tag;
             dispatch_component_remove_hooks(component, entity);
+            if (is_tag && !component_lifecycle_hooks_->any_tag.empty()) {
+                dispatch_any_tag_change_hooks(entity, component, false);
+            }
         }
         remove_from_groups_before_component_removal(index, entity_index(component));
         return found->remove(entity);
@@ -892,6 +955,10 @@ Entity Registry::register_component_impl(
         component_catalog_.type_keys[record.type_key] = index;
     }
     component_catalog_.records[index] = std::move(record);
+    if (tag && !component_lifecycle_hooks_->any_tag.empty()) {
+        // A new tag is hooked by every on_any_tag_change subscriber: invalidate structural jobs' hook caches.
+        ++component_lifecycle_hooks_->revision;
+    }
     return component;
 }
 
@@ -1003,7 +1070,8 @@ void Registry::unregister_component_entity(Entity component) {
         group_index_.groups.end());
     rebuild_group_ownership();
     storage_registry_.storages.erase(component_index);
-    if (component_lifecycle_hooks_->hooks.erase(component_index) != 0) {
+    const bool any_tag_hooked = record->info.tag && !component_lifecycle_hooks_->any_tag.empty();
+    if (component_lifecycle_hooks_->hooks.erase(component_index) != 0 || any_tag_hooked) {
         ++component_lifecycle_hooks_->revision;
     }
 

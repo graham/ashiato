@@ -461,6 +461,222 @@ TEST_CASE("destroying a component entity removes its lifecycle hooks") {
     REQUIRE(added_count == 0);
 }
 
+namespace {
+
+struct TagChangeCall {
+    ashiato::Entity entity;
+    ashiato::Entity tag;
+    bool added = false;
+    bool present = false;
+};
+
+ashiato::Registry::ComponentLifecycleHookSubscription record_tag_changes(
+    ashiato::Registry& registry,
+    std::vector<TagChangeCall>& calls) {
+    return registry.on_any_tag_change(
+        [&calls](ashiato::Registry& hooked_registry, ashiato::Entity entity, ashiato::Entity tag, bool added) {
+            calls.push_back(TagChangeCall{entity, tag, added, hooked_registry.has(entity, tag)});
+        });
+}
+
+}  // namespace
+
+TEST_CASE("any tag change hook fires once per tag added or removed") {
+    ashiato::Registry registry;
+    const ashiato::Entity active = registry.register_component<Active>("Active");
+    registry.register_component<Position>("Position");
+    const ashiato::Entity runtime_tag = registry.register_tag("RuntimeTag");
+    const ashiato::Entity entity = registry.create();
+
+    std::vector<TagChangeCall> calls;
+    auto subscription = record_tag_changes(registry, calls);
+    REQUIRE(subscription.active());
+
+    REQUIRE(registry.add<Active>(entity));
+    REQUIRE(calls.size() == 1);
+    REQUIRE(calls[0].entity == entity);
+    REQUIRE(calls[0].tag == active);
+    REQUIRE(calls[0].added);
+    REQUIRE(calls[0].present);
+
+    REQUIRE(registry.add<Active>(entity));
+    REQUIRE(calls.size() == 1);
+
+    REQUIRE(registry.remove<Active>(entity));
+    REQUIRE(calls.size() == 2);
+    REQUIRE(calls[1].entity == entity);
+    REQUIRE(calls[1].tag == active);
+    REQUIRE_FALSE(calls[1].added);
+    REQUIRE(calls[1].present);
+    REQUIRE_FALSE(registry.has<Active>(entity));
+
+    REQUIRE_FALSE(registry.remove<Active>(entity));
+    REQUIRE(calls.size() == 2);
+
+    REQUIRE(registry.add_tag(entity, runtime_tag));
+    REQUIRE(registry.remove_tag(entity, runtime_tag));
+    REQUIRE(calls.size() == 4);
+    REQUIRE(calls[2].tag == runtime_tag);
+    REQUIRE(calls[2].added);
+    REQUIRE(calls[3].tag == runtime_tag);
+    REQUIRE_FALSE(calls[3].added);
+
+    REQUIRE(registry.add<Position>(entity, Position{1, 2}) != nullptr);
+    registry.write<Position>(entity).x = 3;
+    REQUIRE(registry.remove<Position>(entity));
+    REQUIRE(calls.size() == 4);
+}
+
+TEST_CASE("any tag change hook runs after the tag's own hooks") {
+    ashiato::Registry registry;
+    registry.register_component<Active>("Active");
+    const ashiato::Entity entity = registry.create();
+
+    std::vector<std::string> order;
+    auto any_subscription = registry.on_any_tag_change(
+        [&](ashiato::Registry&, ashiato::Entity, ashiato::Entity, bool added) {
+            order.push_back(added ? "any+" : "any-");
+        });
+    auto add_subscription = registry.on_component_add<Active>([&](ashiato::Registry&, ashiato::Entity) {
+        order.push_back("tag+");
+    });
+    auto remove_subscription = registry.on_component_remove<Active>([&](ashiato::Registry&, ashiato::Entity) {
+        order.push_back("tag-");
+    });
+
+    REQUIRE(registry.add<Active>(entity));
+    REQUIRE(registry.remove<Active>(entity));
+    REQUIRE(registry.add<Active>(entity));
+    REQUIRE(registry.destroy(entity));
+    REQUIRE(order == std::vector<std::string>{"tag+", "any+", "tag-", "any-", "tag+", "any+", "tag-", "any-"});
+}
+
+TEST_CASE("destroy fires the any tag change hook once per held tag and never for data components") {
+    ashiato::Registry registry;
+    const ashiato::Entity active = registry.register_component<Active>("Active");
+    const ashiato::Entity disabled = registry.register_component<Disabled>("Disabled");
+    registry.register_component<Position>("Position");
+    const ashiato::Entity entity = registry.create();
+    const ashiato::Entity bystander = registry.create();
+
+    REQUIRE(registry.add<Active>(entity));
+    REQUIRE(registry.add<Disabled>(entity));
+    REQUIRE(registry.add<Position>(entity, Position{1, 2}) != nullptr);
+    REQUIRE(registry.add<Active>(bystander));
+
+    std::vector<TagChangeCall> calls;
+    auto subscription = record_tag_changes(registry, calls);
+
+    REQUIRE(registry.destroy(entity));
+    REQUIRE(calls.size() == 2);
+    bool saw_active = false;
+    bool saw_disabled = false;
+    for (const TagChangeCall& call : calls) {
+        REQUIRE(call.entity == entity);
+        REQUIRE_FALSE(call.added);
+        REQUIRE(call.present);
+        saw_active = saw_active || call.tag == active;
+        saw_disabled = saw_disabled || call.tag == disabled;
+    }
+    REQUIRE(saw_active);
+    REQUIRE(saw_disabled);
+    REQUIRE(registry.has<Active>(bystander));
+
+    const ashiato::Entity plain = registry.create();
+    REQUIRE(registry.add<Position>(plain, Position{3, 4}) != nullptr);
+    REQUIRE(registry.destroy(plain));
+    REQUIRE(calls.size() == 2);
+}
+
+TEST_CASE("any tag change subscription stops on reset and outlives its registry") {
+    std::vector<TagChangeCall> calls;
+    ashiato::Registry::ComponentLifecycleHookSubscription survivor;
+    {
+        ashiato::Registry registry;
+        registry.register_component<Active>("Active");
+        const ashiato::Entity entity = registry.create();
+
+        auto subscription = record_tag_changes(registry, calls);
+        REQUIRE(registry.add<Active>(entity));
+        REQUIRE(calls.size() == 1);
+
+        subscription.reset();
+        REQUIRE_FALSE(subscription.active());
+        REQUIRE(registry.remove<Active>(entity));
+        REQUIRE(registry.add<Active>(entity));
+        REQUIRE(calls.size() == 1);
+
+        REQUIRE_FALSE(registry.on_any_tag_change(ashiato::Registry::TagChangeHook{}).active());
+
+        survivor = record_tag_changes(registry, calls);
+        ashiato::Registry::ComponentLifecycleHookSubscription moved = std::move(survivor);
+        REQUIRE_FALSE(survivor.active());
+        REQUIRE(moved.active());
+        REQUIRE(registry.remove<Active>(entity));
+        REQUIRE(calls.size() == 2);
+        survivor = std::move(moved);
+    }
+    REQUIRE(survivor.active());
+    survivor.reset();
+    REQUIRE_FALSE(survivor.active());
+    REQUIRE(calls.size() == 2);
+}
+
+TEST_CASE("structural jobs fire the any tag change hook") {
+    ashiato::Registry registry;
+    registry.register_component<Position>("Position");
+    const ashiato::Entity disabled = registry.register_component<Disabled>("Disabled");
+    const ashiato::Entity entity = registry.create();
+    REQUIRE(registry.add<Position>(entity, Position{1, 0}) != nullptr);
+
+    registry.job<const Position>(0).structural<Disabled>().each(
+        [](auto& view, ashiato::Entity, const Position&) {
+            REQUIRE(view.template add<Disabled>());
+        });
+    registry.job<const Position>(1).structural<Disabled>().each(
+        [](auto& view, ashiato::Entity, const Position&) {
+            REQUIRE(view.template remove<Disabled>());
+        });
+
+    // A first run with no subscriber fills each job's hook cache with "no hooks"; subscribing must invalidate it.
+    registry.run_jobs();
+
+    std::vector<TagChangeCall> calls;
+    auto subscription = record_tag_changes(registry, calls);
+    registry.run_jobs();
+
+    REQUIRE(calls.size() == 2);
+    REQUIRE(calls[0].entity == entity);
+    REQUIRE(calls[0].tag == disabled);
+    REQUIRE(calls[0].added);
+    REQUIRE(calls[1].tag == disabled);
+    REQUIRE_FALSE(calls[1].added);
+    REQUIRE(calls[1].present);
+    REQUIRE_FALSE(registry.has<Disabled>(entity));
+
+    subscription.reset();
+    registry.run_jobs();
+    REQUIRE(calls.size() == 2);
+}
+
+TEST_CASE("a tag registered after subscribing is observed by the any tag change hook") {
+    ashiato::Registry registry;
+    const ashiato::Entity entity = registry.create();
+
+    std::vector<TagChangeCall> calls;
+    auto subscription = record_tag_changes(registry, calls);
+
+    const ashiato::Entity late_tag = registry.register_tag("LateTag");
+    const ashiato::Entity late_typed = registry.register_component<Active>("Active");
+    REQUIRE(registry.add_tag(entity, late_tag));
+    REQUIRE(registry.add<Active>(entity));
+    REQUIRE(calls.size() == 2);
+    REQUIRE(calls[0].tag == late_tag);
+    REQUIRE(calls[1].tag == late_typed);
+    REQUIRE(registry.destroy(entity));
+    REQUIRE(calls.size() == 4);
+}
+
 TEST_CASE("singleton components are created at registration and expose no-entity access") {
     static_assert(HasSingletonGet<ashiato::Registry, GameTime>::value, "singleton components can be read without entity");
     static_assert(HasSingletonWrite<ashiato::Registry, GameTime>::value, "singleton components can be written without entity");
